@@ -1,0 +1,362 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+
+jobs:
+  linux-x64:
+    name: Linux x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Secret Service test dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends dbus dbus-x11 gnome-keyring libsecret-1-0 libglib2.0-0
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Test, build, and smoke-test
+        env:
+          BLOOD_CPU: generic
+        run: |
+          set -euo pipefail
+          blood --version
+          blood test
+          mkdir -p dist/stage
+          blood build bloodring.main -o dist/stage/bring
+          version=$(dist/stage/bring --version | awk '{print $2}')
+          test "$(dist/stage/bring --version)" = "bring $version"
+          tests/smoke_linux.sh dist/stage/bring
+          cp README.md dist/stage/
+          tar --owner=0 --group=0 --numeric-owner -czf "dist/bloodring-${version}-linux-x64.tar.gz" \
+            -C dist/stage bring README.md
+          ls -l dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-linux-x64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  macos-arm64:
+    name: macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Test, build, smoke-test, and package
+        run: |
+          set -euo pipefail
+          blood --version
+          blood test
+          mkdir -p dist/stage
+          blood build bloodring.main -o dist/stage/bring
+          version=$(dist/stage/bring --version | awk '{print $2}')
+          test "$(dist/stage/bring --version)" = "bring $version"
+          BRING="$PWD/dist/stage/bring" python3 tests/test_bring.py
+          strip -x dist/stage/bring
+          codesign --force --sign - --timestamp=none dist/stage/bring
+          codesign --verify --verbose=2 dist/stage/bring
+          test "$(dist/stage/bring --version)" = "bring $version"
+          cp README.md dist/stage/
+          COPYFILE_DISABLE=1 tar --owner=0 --group=0 --numeric-owner --no-xattrs \
+            -czf "dist/bloodring-${version}-macos-arm64.tar.gz" \
+            -C dist/stage bring README.md
+          ls -l dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-macos-arm64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows-x64-ir:
+    name: Windows x86-64 IR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
+      - name: Fetch Blood packages and emit Windows LLVM IR
+        env:
+          BLOOD_CPU: generic
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          ir_dir="${RUNNER_TEMP}/win-ir"
+          rm -rf "$ir_dir"
+          mkdir -p "$ir_dir"
+          blood build --emit-ir bloodring.main --target x86_64-pc-windows-msvc -o "$ir_dir"
+          ls "$ir_dir" | head -20
+          test -f "$ir_dir/MANIFEST.txt"
+          grep -q '^native-src:' "$ir_dir/MANIFEST.txt"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-x64-ir
+          path: ${{ runner.temp }}/win-ir
+          retention-days: 1
+          if-no-files-found: error
+
+  windows-x64:
+    name: Windows x86-64
+    needs: windows-x64-ir
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Locate MSVC and Windows SDK
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+      - name: Cache LLVM ${{ env.LLVM_VERSION }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\blood-ci-tools\llvm-${{ env.LLVM_VERSION }}
+          key: win-llvm-${{ env.LLVM_VERSION }}-x64-v1
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }} on cache miss
+        run: |
+          $llvmRoot = "C:\blood-ci-tools\llvm-$($env:LLVM_VERSION)"
+          $llvmBin = Join-Path $llvmRoot "bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe"))) {
+            New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+            $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM $($env:LLVM_VERSION)" }
+            tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM archive" }
+            Remove-Item -LiteralPath $archive -Force
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-x64-ir
+          path: ${{ runner.temp }}/win-ir
+
+      - name: Compile IR and native shims, then link bring.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $irDir = Join-Path $env:RUNNER_TEMP "win-ir"
+          $objDir = Join-Path $env:RUNNER_TEMP "win-obj"
+          $stageDir = Join-Path $env:RUNNER_TEMP "win-stage"
+          New-Item -ItemType Directory -Force -Path $objDir, $stageDir | Out-Null
+
+          $manifestPath = Join-Path $irDir "MANIFEST.txt"
+          $manifestLines = if (Test-Path -LiteralPath $manifestPath) { @(Get-Content -LiteralPath $manifestPath) } else { @() }
+          $llPaths = @(Get-ChildItem -LiteralPath $irDir -Filter "*.ll" | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($llPaths.Count -eq 0) { throw "No .ll shards found in $irDir" }
+
+          $cflagsLine = ($manifestLines | Where-Object { $_ -like 'cflags: *' } | Select-Object -First 1)
+          $irCflags = @()
+          if ($cflagsLine) {
+            $irCflags = @($cflagsLine.Substring(8).Trim() -split '\s+' | Where-Object { $_ -ne '' })
+          }
+          if ($irCflags.Count -eq 0) {
+            $irCflags = @("-O3", "-Wno-override-module", "-fms-runtime-lib=dll", "--target=x86_64-pc-windows-msvc")
+          }
+          if (-not ($irCflags -contains "-Wno-override-module")) { $irCflags += "-Wno-override-module" }
+          if (-not ($irCflags -contains "-fms-runtime-lib=dll")) { $irCflags += "-fms-runtime-lib=dll" }
+          if (-not ($irCflags | Where-Object { $_ -like "--target=*" })) { $irCflags += "--target=x86_64-pc-windows-msvc" }
+          Write-Host ("IR cflags: " + ($irCflags -join " "))
+
+          $llPaths | ForEach-Object -Parallel {
+            $base = [System.IO.Path]::GetFileNameWithoutExtension($_)
+            $obj = Join-Path $using:objDir ($base + ".obj")
+            $flags = @($using:irCflags)
+            & clang.exe -c @flags $_ -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "clang failed on $_ ($LASTEXITCODE)" }
+          } -ThrottleLimit ([Environment]::ProcessorCount)
+
+          $nativeJobs = @()
+          $pendingNativeCflags = $null
+          foreach ($line in $manifestLines) {
+            if ($line -match '^native-cflags: (.*)$') {
+              $pendingNativeCflags = $Matches[1]
+            } elseif ($line -match '^native-src: ([^ ]+) ') {
+              if (-not $pendingNativeCflags) { throw "native-src without preceding native-cflags: $line" }
+              $nativeJobs += [pscustomobject]@{ Rel = $Matches[1]; Cflags = $pendingNativeCflags }
+              $pendingNativeCflags = $null
+            }
+          }
+          Write-Host ("Native C sources: " + $nativeJobs.Count)
+          $nativeJobs | ForEach-Object -Parallel {
+            $job = $_
+            $srcPath = Join-Path $using:irDir ($job.Rel.Replace('/', '\'))
+            if (-not (Test-Path -LiteralPath $srcPath)) { throw "Staged native source missing: $srcPath" }
+            $cname = ($job.Rel -replace '[/\\:]', '_')
+            $obj = Join-Path $using:objDir ("native_" + $cname + ".obj")
+            $flags = @($job.Cflags.Trim() -split '\s+' | Where-Object { $_ -ne '' })
+            & clang.exe -c @flags $srcPath -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "clang failed on native source $($job.Rel) ($LASTEXITCODE)" }
+          } -ThrottleLimit ([Environment]::ProcessorCount)
+
+          $objs = @(Get-ChildItem -LiteralPath $objDir -Filter "*.obj" | Sort-Object Name | ForEach-Object { $_.FullName })
+          $resFiles = @(Get-ChildItem -LiteralPath $irDir -Filter "*.res" -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName })
+          $linkInputs = @($objs + $resFiles)
+          $rsp = Join-Path $objDir "link.rsp"
+          $rspLines = @($linkInputs | ForEach-Object { '"' + ($_.Replace('\', '/').Replace('"', '\"')) + '"' })
+          [System.IO.File]::WriteAllText($rsp, (($rspLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          $outExe = Join-Path $stageDir "bring.exe"
+          $winLibs = @(
+            "kernel32.lib", "synchronization.lib", "bcrypt.lib", "ws2_32.lib",
+            "legacy_stdio_definitions.lib", "msvcrt.lib", "ucrt.lib", "vcruntime.lib",
+            "advapi32.lib", "shell32.lib", "ole32.lib", "oleaut32.lib", "user32.lib", "uuid.lib"
+          )
+          & lld-link.exe /NOLOGO /Brepro /SUBSYSTEM:CONSOLE /STACK:8388608 /NODEFAULTLIB:libcmt `
+            /OPT:REF /OPT:SAFEICF /DEBUG:NONE `
+            "/OUT:$outExe" "@$rsp" @winLibs
+          if ($LASTEXITCODE -ne 0) { throw "lld-link failed ($LASTEXITCODE)" }
+
+          $b = [System.IO.File]::ReadAllBytes($outExe)
+          $peOff = [System.BitConverter]::ToInt32($b, 0x3C)
+          $machine = [System.BitConverter]::ToUInt16($b, $peOff + 4)
+          $magic = [System.BitConverter]::ToUInt16($b, $peOff + 24)
+          if ($b[0] -ne 0x4D -or $b[1] -ne 0x5A -or $machine -ne 0x8664 -or $magic -ne 0x020B) {
+            throw "Invalid PE32+ x64 image ($outExe)"
+          }
+          Write-Host "Built PE32+ x64 ($($b.Length) bytes)"
+          "BRING_EXE=$outExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Smoke-test and package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = $env:BRING_EXE
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File tests/smoke_windows.ps1 -Exe $exe
+          if ($LASTEXITCODE -ne 0) { throw "smoke_windows.ps1 failed ($LASTEXITCODE)" }
+          $versionLine = & $exe --version
+          if (-not ($versionLine -match '^bring ([0-9]+\.[0-9]+\.[0-9]+)$')) { throw "unexpected version output: $versionLine" }
+          $version = $Matches[1]
+          $stageDir = Split-Path -Parent $exe
+          Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stageDir "README.md")
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $zip = Join-Path "dist" ("bloodring-" + $version + "-windows-x64.zip")
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zip -Force
+          Get-ChildItem -LiteralPath "dist"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-x64, macos-arm64, windows-x64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-linux-x64
+          path: dist
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-macos-arm64
+          path: dist
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-windows-x64
+          path: dist
+
+      - name: Checksums and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          version="${TAG#v}"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "bloodring $version" \
+            --notes "Prebuilt bloodring $version binaries.
+
+          Assets:
+          - bloodring-$version-linux-x64.tar.gz (Linux x86-64)
+          - bloodring-$version-macos-arm64.tar.gz (macOS Apple Silicon)
+          - bloodring-$version-windows-x64.zip (Windows x86-64)
+          - SHA256SUMS.txt
+
+          Each archive contains the bring binary and README.md. Verify downloads with
+          sha256sum -c SHA256SUMS.txt." \
+            *.tar.gz *.zip SHA256SUMS.txt

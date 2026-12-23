@@ -309,6 +309,25 @@ blood test
 uv run --no-project python tests/test_bring.py
 ```
 
+## Releases
+
+Prebuilt binaries are attached to GitHub Releases:
+
+| Target | Asset |
+| --- | --- |
+| Linux x86-64 | `bloodring-<version>-linux-x64.tar.gz` |
+| macOS Apple Silicon | `bloodring-<version>-macos-arm64.tar.gz` |
+| Windows x86-64 | `bloodring-<version>-windows-x64.zip` |
+
+Each archive contains the `bring` binary (`bring.exe` on Windows) and `README.md`.
+`SHA256SUMS.txt` is published with each release. The Linux build is produced on Ubuntu 24.04 and
+requires glibc 2.39 or newer plus a running Secret Service provider (`libsecret-1` and GLib are
+loaded at runtime). Intel Macs are not prebuilt yet.
+
+Releases are built by `.github/workflows/release.yml` on native Linux, macOS, and Windows runners
+when a `v*` tag is pushed. The workflow runs unit tests and live smoke tests against the OS
+credential store and clipboard on each platform before publishing.
+
 ## Layout
 
 - `prompt.blood` - controlling-terminal raw-mode field prompt, `*` masking, UTF-8/backspace
