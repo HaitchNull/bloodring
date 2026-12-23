@@ -84,8 +84,8 @@ retain a `SealedSecret`, the application's developer owns that lifetime and its 
 - Volatile zeroization of bloodring buffers on normal and handled error paths.
 - Unit and integration tests covering the prompt, masking, UTF-8, backspace, keychain round-trip,
   clipboard clearing, fd delivery, wrong-key rejection, and vault lock invalidation.
-- Cross-target compilation of the Linux and Windows paths (including C shim compilation and
-  target-symbol pruning).
+- Cross-platform release builds for Linux x86-64, macOS arm64, and Windows x86-64, including C
+  shim compilation and live Linux Secret Service and Windows Credential Manager smoke tests.
 
 ## What is not implemented or not guaranteed
 
@@ -96,9 +96,10 @@ retain a `SealedSecret`, the application's developer owns that lifetime and its 
   `InvalidSecret` even though the generic credential contract allows up to 65536 bytes. They are
   stored as raw bytes, not Python keyring's UTF-16 text encoding, so byte fidelity is preserved
   but cross-reading with Python keyring on Windows is not guaranteed.
-- End-to-end live tests on Linux and Windows. The in-repo integration suite exercises macOS; the
-  Linux and Windows paths are checked by cross-target compilation and need a real Secret Service
-  session or Windows desktop for live tests.
+- Interactive prompt tests on Linux and Windows. The in-repo Python suite exercises the macOS
+  prompt, Keychain, and clipboard; release CI smoke tests exercise live Linux Secret Service
+  CRUD/fd delivery and live Windows Credential Manager/clipboard CRUD, but not the interactive
+  prompt on those platforms.
 - `mlock`, `VirtualLock`, or anti-core-dump memory protection. Keys and scratch buffers can still
   be swapped or captured in core dumps.
 - Protection against a same-user debugger, root, injected library, or memory-reading process.
