@@ -1,0 +1,183 @@
+/// Copy a secret to the OS clipboard without printing it.
+namespace bloodring
+
+/// Runs `program` with `args`, writing `secret` to the child's stdin, and fails if the child
+/// exits non-zero. The secret never appears in argv or the child's environment.
+priv fn clipboard_pipe(program: str, args: [str], secret: [u8]) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let child: std.sys.PipeChild = std.sys.spawn_stdin(cmd)?
+    let w: Result<(), std.sys.IoError> = try {
+        std.sys.PipeChild.write_all(mut child, secret)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match w {
+        .Err { error } => {
+            std.sys.PipeChild.abort(move child)
+            fail error
+        },
+        .Ok { .. } => (),
+    }
+    let out: std.sys.Output = std.sys.PipeChild.close(move child)?
+    match out.status {
+        .Code { code } => if code != 0u8 {
+            fail std.sys.io_of(std.os.EIO, program)
+        },
+        _ => fail std.sys.io_of(std.os.EIO, program),
+    }
+}
+
+/// Copies `secret` directly to the system clipboard. On macOS this uses the absolute path
+/// `/usr/bin/pbcopy`, on Windows `clip`, and on Linux tries `wl-copy`, `xclip`, then `xsel`.
+pub fn copy_to_clipboard(secret: [u8]) needs { std.sys.Process } fails { std.sys.IoError } {
+    if std.os.macos() {
+        clipboard_pipe("/usr/bin/pbcopy", [], secret)?
+        return
+    }
+    if std.os.windows() {
+        clipboard_pipe("clip", [], secret)?
+        return
+    }
+    let first: Result<(), std.sys.IoError> = try {
+        clipboard_pipe("wl-copy", [], secret)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match first {
+        .Ok { .. } => return,
+        .Err { error } => {
+            if !(error.kind is .NotFound) { fail error }
+        },
+    }
+    let second: Result<(), std.sys.IoError> = try {
+        clipboard_pipe("xclip", ["-selection", "clipboard"], secret)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match second {
+        .Ok { .. } => return,
+        .Err { error } => {
+            if !(error.kind is .NotFound) { fail error }
+        },
+    }
+    clipboard_pipe("xsel", ["--clipboard", "--input"], secret)?
+}
+
+
+/// Runs `program` with `args` and returns up to `max_bytes` of its stdout as the clipboard
+/// content. The secret never appears in argv or environment; it travels only in the child's
+/// private stdout pipe.
+priv fn clipboard_read_pipe(
+    program: str,
+    args: [str],
+    max_bytes: u64,
+) -> std.bytes.Bytes needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, max_bytes + 1u64)?
+    match out.spawn {
+        .Some(err) => {
+            std.Vec.zeroize(mut out.stdout)
+            std.Vec.zeroize(mut out.stderr)
+            fail err
+        },
+        .None => (),
+    }
+    match out.status {
+        .Code { code } => if code != 0u8 {
+            std.Vec.zeroize(mut out.stdout)
+            std.Vec.zeroize(mut out.stderr)
+            fail std.sys.io_of(std.os.EIO, program)
+        },
+        _ => {
+            std.Vec.zeroize(mut out.stdout)
+            std.Vec.zeroize(mut out.stderr)
+            fail std.sys.io_of(std.os.EIO, program)
+        },
+    }
+    if out.truncated || out.stdout.len() > max_bytes {
+        std.Vec.zeroize(mut out.stdout)
+        std.Vec.zeroize(mut out.stderr)
+        fail std.sys.io(std.sys.IoKind.Invalid, "clipboard content exceeds the maximum secret size")
+    }
+    std.bytes.Bytes.from_vec(move out.stdout)
+}
+
+/// Reads the system clipboard into `Bytes`, bounded by `max_bytes`. macOS uses `/usr/bin/pbpaste`,
+/// Windows uses PowerShell's `Get-Clipboard`, and Linux tries `wl-paste`, `xclip`, then `xsel`.
+/// The caller owns the returned buffer and must zeroize it after use.
+pub fn read_clipboard(max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Process } fails { std.sys.IoError } {
+    if std.os.macos() {
+        let no_args: [str] = []
+        return clipboard_read_pipe("/usr/bin/pbpaste", no_args, max_bytes)?
+    }
+    if std.os.windows() {
+        let args: [str] = ["-NoProfile", "-Command", "[Console]::Out.Write((Get-Clipboard -Raw))"]
+        return clipboard_read_pipe("powershell", args, max_bytes)?
+    }
+    let no_args: [str] = []
+    let first: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        Result.Ok { value: clipboard_read_pipe("wl-paste", ["--no-newline"], max_bytes)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match first {
+        .Ok { value } => return value,
+        .Err { error } => if !(error.kind is .NotFound) { fail error },
+    }
+    let second: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        Result.Ok { value: clipboard_read_pipe("xclip", ["-selection", "clipboard", "-o"], max_bytes)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match second {
+        .Ok { value } => return value,
+        .Err { error } => if !(error.kind is .NotFound) { fail error },
+    }
+    clipboard_read_pipe("xsel", ["--clipboard", "--output"], max_bytes)?
+}
+
+
+/// Clears the system clipboard best-effort after its contents have been ingested. macOS writes
+/// an empty string with `/usr/bin/pbcopy`; Windows clears with PowerShell; Linux tries
+/// `wl-copy --clear`, `xclip` with empty stdin, then `xsel --clear`.
+pub fn clear_clipboard() needs { std.sys.Process } fails { std.sys.IoError } {
+    let empty: [u8] = []
+    if std.os.macos() {
+        clipboard_pipe("/usr/bin/pbcopy", [], empty)?
+        return
+    }
+    if std.os.windows() {
+        clipboard_pipe("powershell", ["-NoProfile", "-Command", "Set-Clipboard -Value $$null"], empty)?
+        return
+    }
+    let first: Result<(), std.sys.IoError> = try {
+        clipboard_pipe("wl-copy", ["--clear"], empty)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match first {
+        .Ok { .. } => return,
+        .Err { error } => if !(error.kind is .NotFound) { fail error },
+    }
+    let second: Result<(), std.sys.IoError> = try {
+        clipboard_pipe("xclip", ["-selection", "clipboard"], empty)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match second {
+        .Ok { .. } => return,
+        .Err { error } => if !(error.kind is .NotFound) { fail error },
+    }
+    clipboard_pipe("xsel", ["--clipboard", "--clear"], empty)?
+}

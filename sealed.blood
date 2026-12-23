@@ -1,0 +1,98 @@
+/// Opaque encrypted credential value. It intentionally implements no Copy, Clone, Show,
+/// serialization, or packing traits, and exposes plaintext only inside [[SealedSecret.use]].
+namespace bloodring
+
+/// Errors raised by the encrypted credential vault.
+@derive(Copy, std.Eq, std.Show)
+pub enum VaultError {
+    NotFound,
+    InvalidKey,
+    InvalidSecret,
+    AccessDenied,
+    Unsupported,
+    StoreFailed,
+    RandomFailed,
+    CryptoFailed,
+    BadTag,
+    Locked,
+    InputTooLarge,
+    InvalidInput,
+}
+
+/// An encrypted credential bound to its service, account, and session key. Fields are private.
+/// A value is decrypted only for the duration of a [[SealedSecret.use]] callback.
+pub struct SealedSecret {
+    priv nonce: std.bytes.Bytes,
+    priv aad: std.bytes.Bytes,
+    priv sealed: std.bytes.Bytes,
+}
+
+/// Decrypts `s` with the session key in `v`, passes the plaintext borrow to `f`, then wipes the
+/// scratch plaintext. The plaintext is never returned; callers must not copy or retain it.
+pub fn SealedSecret.use<R: ?Discard>(
+    s: SealedSecret,
+    v: Vault,
+    f: |[u8]| -> R,
+) -> R fails { VaultError } {
+    if std.crypto.AesGcmKey.is_wiped(v.key) {
+        fail .Locked
+    }
+    if s.sealed.len() < 16u64 {
+        fail .BadTag
+    }
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.sealed.len() - 16u64)
+    defer scratch.zeroize()
+    try {
+        std.crypto.AesGcmKey.open(
+            v.key,
+            s.nonce.view_of(),
+            s.aad.view_of(),
+            s.sealed.view_of(),
+            mut scratch,
+        )?
+    } catch {
+        _ => fail VaultError.BadTag,
+    }
+    f(scratch.view_of())
+}
+
+/// Explicitly wipes a sealed value and releases its buffers.
+pub fn SealedSecret.release(move s: SealedSecret) {
+    let SealedSecret { nonce, aad, sealed } = move s
+    nonce.zeroize()
+    aad.zeroize()
+    sealed.zeroize()
+}
+
+/// Releases the session key and wipes its schedule. Handles produced by this vault can no
+/// longer be decrypted.
+pub fn Vault.close(move v: Vault) {
+    let Vault { key } = move v
+    std.crypto.AesGcmKey.wipe(mut key)
+}
+
+/// Locks the vault by wiping the current session key and replacing it with a fresh random key.
+/// Previously returned `SealedSecret` handles fail with `BadTag` after a lock.
+pub fn Vault.lock(mut v: Vault) -> () needs { std.sys.Random } fails { VaultError } {
+    std.crypto.AesGcmKey.wipe(mut v.key)
+    v.key = fresh_key()?
+}
+
+/// Raises the security failure when a sealed value cannot be authenticated or plaintext cannot
+/// be exposed. Kept here so callers share the same failure vocabulary.
+pub fn vault_error_message(e: VaultError) -> str {
+    match e {
+        .NotFound => "credential not found",
+        .InvalidKey => "invalid service or account",
+        .InvalidSecret => "invalid secret (empty or too large)",
+        .AccessDenied => "access denied by the OS credential store",
+        .Unsupported => "OS credential store is not supported on this platform",
+        .StoreFailed => "OS credential store failed",
+        .RandomFailed => "could not obtain OS random bytes",
+        .CryptoFailed => "could not encrypt the credential",
+        .BadTag => "credential failed authentication",
+        .Locked => "vault is locked",
+        .InputTooLarge => "credential input exceeds the maximum size",
+        .InvalidInput => "invalid credential input",
+    }
+}

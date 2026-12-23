@@ -1,0 +1,12 @@
+/// Tiny Blood application using Bloodring as a library.
+Package {
+    name: "vaultdemo"
+    version: "0.1.0"
+    src: "."
+    entry: "vaultdemo.main"
+    caps: [.Fs, .Env, .Stdio, .Tty, .Process, .Random]
+    deps: [
+        Dep { name: "bloodring", source: .Path { path: "../.." }, caps: [.Fs, .Env, .Stdio, .Tty, .Process, .Random], allow_ffi: true },
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true },
+    ]
+}

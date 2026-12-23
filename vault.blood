@@ -1,0 +1,209 @@
+/// Encrypted in-process credential variable and OS-keychain ingestion/retrieval.
+///
+/// `Vault` holds an AES-256-GCM session key in memory (as an expanded key schedule). Each
+/// `SealedSecret` stores AEAD ciphertext with a fresh 96-bit nonce and canonical associated data
+/// binding service, account, and purpose. Plaintext is only exposed inside `SealedSecret.use`.
+namespace bloodring
+
+/// An in-process vault with a random session key. Construct with [[Vault.open]].
+pub struct Vault {
+    priv key: std.crypto.AesGcmKey,
+}
+
+/// Creates a fresh random session key.
+priv fn fresh_key() -> std.crypto.AesGcmKey needs { std.sys.Random } fails { VaultError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => fail VaultError.RandomFailed,
+    }
+    defer std.Vec.zeroize(mut raw)
+    let key: std.crypto.AesGcmKey = try {
+        std.crypto.AesGcmKey.new(raw.view_of())?
+    } catch {
+        _ => fail VaultError.CryptoFailed,
+    }
+    key
+}
+
+/// Opens a new vault with a fresh random AES-256-GCM session key.
+pub fn Vault.open() -> Vault needs { std.sys.Random } fails { VaultError } {
+    Vault { key: fresh_key()? }
+}
+
+/// Builds the canonical associated data for a credential binding.
+priv fn credential_aad(service: str, account: str) -> std.bytes.Bytes {
+    let aad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + service.len() + account.len())
+    aad.push_str("bloodring.v1")
+    aad.push_u64_le(service.len())
+    aad.push_str(service)
+    aad.push_u64_le(account.len())
+    aad.push_str(account)
+    aad.push_u64_le(10u64)
+    aad.push_str("credential")
+    aad
+}
+
+/// Encrypts `plain` under `vault`'s session key. Never stores or logs the plaintext.
+priv fn seal_view(
+    vault: Vault,
+    service: str,
+    account: str,
+    plain: [u8],
+) -> SealedSecret needs { std.sys.Random } fails { VaultError } {
+    if std.crypto.AesGcmKey.is_wiped(vault.key) {
+        fail .Locked
+    }
+    let nonce_raw: Vec<u8> = try {
+        std.sys.Random.bytes(12u64)?
+    } catch {
+        std.os.Errno { .. } => fail VaultError.RandomFailed,
+    }
+    let nonce: std.bytes.Bytes = std.bytes.Bytes.from_vec(move nonce_raw)
+    let aad: std.bytes.Bytes = credential_aad(service, account)
+    let sealed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len + 16u64)
+    let seal_res: Result<(), std.crypto.AeadError> = try {
+        std.crypto.AesGcmKey.seal(vault.key, nonce.view_of(), aad.view_of(), plain, mut sealed)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match seal_res {
+        .Ok { .. } => SealedSecret { nonce, aad, sealed },
+        .Err { .. } => {
+            nonce.zeroize()
+            aad.zeroize()
+            sealed.zeroize()
+            fail VaultError.CryptoFailed
+        },
+    }
+}
+
+/// Maps an OS credential-store failure into the vault vocabulary.
+priv fn store_error(e: ui.desktop.CredentialError) -> VaultError {
+    match e {
+        .NotFound => VaultError.NotFound,
+        .InvalidKey => VaultError.InvalidKey,
+        .InvalidSecret => VaultError.InvalidSecret,
+        .AccessDenied => VaultError.AccessDenied,
+        .Unsupported => VaultError.Unsupported,
+        .Failed => VaultError.StoreFailed,
+    }
+}
+
+/// Ingests an owned secret buffer: encrypts it into a `SealedSecret`, stores the original bytes
+/// in the OS credential manager, and wipes the caller's buffer on return. If storage fails, the
+/// newly built sealed value is wiped as well.
+pub fn Vault.ingest_bytes(
+    vault: Vault,
+    service: str,
+    account: str,
+    move secret: std.bytes.Bytes,
+) -> SealedSecret needs { std.sys.Random, ui.desktop.CredentialHost } fails { VaultError } {
+    defer secret.zeroize()
+    let sealed: SealedSecret = seal_view(vault, service, account, secret.view_of())?
+    let stored: Result<(), ui.desktop.CredentialError> = try {
+        ui.desktop.CredentialHost.set(service, account, secret.view_of())?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match stored {
+        .Ok { .. } => sealed,
+        .Err { error } => {
+            SealedSecret.release(move sealed)
+            fail store_error(error)
+        },
+    }
+}
+
+/// Retrieves a credential from the OS credential manager and immediately seals it into a
+/// process-local `SealedSecret`. The keychain response is wiped before returning.
+pub fn Vault.retrieve(
+    vault: Vault,
+    service: str,
+    account: str,
+) -> SealedSecret needs { std.sys.Random, ui.desktop.CredentialHost } fails { VaultError } {
+    let raw: Vec<u8> = try {
+        ui.desktop.CredentialHost.get(service, account)?
+    } catch {
+        e => {
+            let mapped: VaultError = store_error(e)
+            fail mapped
+        },
+    }
+    let secret: std.bytes.Bytes = std.bytes.Bytes.from_vec(move raw)
+    defer secret.zeroize()
+    seal_view(vault, service, account, secret.view_of())?
+}
+
+/// Reads all bytes from inherited descriptor `fd_num` into a wipeable buffer, bounded by
+/// `max_bytes`. The descriptor remains open and owned by the caller.
+pub fn read_secret_fd(fd_num: u64, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    if fd_num > 2_147_483_647u64 {
+        fail VaultError.InvalidInput
+    }
+    let fd: std.os.Fd = std.os.from_raw(fd_num.to_i32())
+    defer { let _ = std.os.into_raw(move fd) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if max_bytes < 4096u64 { max_bytes } else { 4096u64 })
+    errdefer out.zeroize()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    defer chunk.zeroize()
+    loop {
+        chunk.clear()
+        let got: u64 = std.sys.Fs.read_some(fd, mut chunk)?
+        if got == 0u64 { break }
+        out.push_bytes(chunk.view_of())
+        if out.len() > max_bytes {
+            fail VaultError.InputTooLarge
+        }
+    }
+    out
+}
+
+/// Ingests a secret from an inherited file descriptor into a sealed value and the OS credential
+/// manager. The descriptor is read to EOF and left open.
+pub fn Vault.ingest_fd(
+    vault: Vault,
+    service: str,
+    account: str,
+    fd_num: u64,
+    max_bytes: u64,
+) -> SealedSecret needs { std.sys.Fs, std.sys.Random, ui.desktop.CredentialHost } fails { std.sys.IoError, VaultError } {
+    let bytes: std.bytes.Bytes = read_secret_fd(fd_num, max_bytes)?
+    Vault.ingest_bytes(vault, service, account, move bytes)?
+}
+
+/// Ingests a secret from standard input (up to `max_bytes`).
+pub fn Vault.ingest_stdin(
+    vault: Vault,
+    service: str,
+    account: str,
+    max_bytes: u64,
+) -> SealedSecret needs { std.sys.Stdio, std.sys.Random, ui.desktop.CredentialHost } fails { std.sys.IoError, VaultError } {
+    let bytes: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(max_bytes)?
+    Vault.ingest_bytes(vault, service, account, move bytes)?
+}
+
+/// Ingests a secret from the OS clipboard (up to `max_bytes`).
+pub fn Vault.ingest_clipboard(
+    vault: Vault,
+    service: str,
+    account: str,
+    max_bytes: u64,
+) -> SealedSecret needs { std.sys.Process, std.sys.Random, ui.desktop.CredentialHost } fails { std.sys.IoError, VaultError } {
+    let bytes: std.bytes.Bytes = read_clipboard(max_bytes)?
+    let cleared: Result<(), std.sys.IoError> = try {
+        clear_clipboard()?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match cleared {
+        .Ok { .. } => Vault.ingest_bytes(vault, service, account, move bytes)?,
+        .Err { error } => {
+            bytes.zeroize()
+            fail error
+        },
+    }
+}

@@ -1,0 +1,10 @@
+/// Bloodring: secure credential prompt and OS-keychain CLI for Blood.
+/// No network capability is requested.
+Package {
+    name: "bloodring"
+    version: "0.5.0"
+    src: "."
+    entry: "bloodring.main"
+    caps: [.Fs, .Env, .Stdio, .Tty, .Process, .Random]
+    deps: [Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }]
+}

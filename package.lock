@@ -1,0 +1,14 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "ui.desktop"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:532c3509606af0fbee865d18bc0daab867eea4fe8f0d8da88e79e1d8a9518e45"
+      path: "pkg/ui/desktop"
+      allow_ffi: true
+    }
+  ]
+}

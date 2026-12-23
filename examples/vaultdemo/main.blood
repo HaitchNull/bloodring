@@ -1,0 +1,70 @@
+/// Small Blood application that retrieves a credential through Bloodring's Vault API.
+namespace vaultdemo
+
+priv fn print_error(context: str, message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vaultdemo: $context: $message")
+}
+
+priv fn demo() -> u8 needs { std.sys.Stdio, std.sys.Random, ui.desktop.CredentialHost } {
+    let vault: bloodring.Vault = try {
+        bloodring.Vault.open()?
+    } catch {
+        e => {
+            print_error("open", bloodring.vault_error_message(e))
+            return 1
+        },
+    }
+    defer bloodring.Vault.close(move vault)
+
+    let loaded: bloodring.SealedSecret = try {
+        bloodring.Vault.retrieve(vault, "BringTest", "btest")?
+    } catch {
+        bloodring.VaultError.NotFound => {
+            print_error("retrieve", "credential not found")
+            return 1
+        },
+        bloodring.VaultError.AccessDenied => {
+            print_error("retrieve", "access denied")
+            return 1
+        },
+        bloodring.VaultError.Unsupported => {
+            print_error("retrieve", "credential store unsupported")
+            return 1
+        },
+        e => {
+            print_error("retrieve", bloodring.vault_error_message(e))
+            return 1
+        },
+    }
+    defer bloodring.SealedSecret.release(move loaded)
+
+    let rc: u8 = try {
+        bloodring.SealedSecret.use(loaded, vault, |plain: [u8]| -> u8 {
+            std.sys.Stdio.write_out("Bloodring retrieved secret: ") ?? ()
+            std.sys.Stdio.write_out(plain) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            0u8
+        })?
+    } catch {
+        e => {
+            print_error("decrypt", bloodring.vault_error_message(e))
+            return 1
+        },
+    }
+    rc
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Tty.Live,
+        std.sys.Random.Live,
+        ui.desktop.KeychainSys,
+        ui.desktop.CredentialHost.Live,
+    } {
+        demo()
+    }
+}

@@ -1,0 +1,487 @@
+/// Bloodring (`bring`): a small secure credential CLI for Blood and the shell.
+namespace bloodring
+
+priv const VERSION: str = "0.5.0"
+
+priv const USAGE: str = "bloodring ${VERSION} - secure credential CLI\n\nUSAGE:\n    bring <command> [options] [service] [account]\n\nCOMMANDS:\n    set                          Prompt for service, account, then secret; store in keychain\n    set -c                       Read the secret from the clipboard and store it\n    get <service> <account>       Copy a secret to the OS clipboard and say so\n    delete <service> <account>    Delete a stored secret\n    has <service> <account>       Exit 0 when the secret exists, 1 otherwise\n    prompt                        Read a secret and copy it to the clipboard (or --fd)\n\nOPTIONS:\n    --silent, -s                  Mask every typed secret character immediately with *\n    --stdin                       For set: read the secret from stdin instead of /dev/tty\n    --confirm                     For set: prompt twice and require the same secret\n    --allow-empty                 For prompt: accept an empty secret\n    --clipboard, -c               set: read from clipboard; get/prompt: copy to clipboard\n    --fd N                        For get/prompt: write the secret to inherited fd N (3 or greater)\n    --newline                     For get/prompt with --fd: append a newline after the secret\n    --quiet, -q                   Suppress the clipboard confirmation message\n    --help, -h                    Show this help\n    --version, -V                 Show the version\n\nSECURITY:\n    Secret bytes are never written to stdout, stderr, argv, or the environment.\n    Prompted secrets are read from /dev/tty, never stdin, with echo and line editing off.\n    By default the newest typed character is visible and becomes * when the next character is\n    typed. Use --silent/-s when someone may be watching remotely. The secret is zeroized after use.\n    Delivery is the OS clipboard by default (silent with --quiet), or an inherited fd >= 3.\n    The clipboard is readable by other applications; --fd 1 and --fd 2 are refused.\n"
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(USAGE) ?? ()
+}
+
+priv fn print_version() needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("bring ${VERSION}\n") ?? ()
+}
+
+priv fn parse_u64_arg(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn cred_message(e: ui.desktop.CredentialError) -> str {
+    match e {
+        .NotFound => "credential not found",
+        .InvalidKey => "invalid service or account",
+        .InvalidSecret => "invalid secret (empty or too large)",
+        .AccessDenied => "access denied by the OS credential store",
+        .Unsupported => "OS credential store is not supported on this platform",
+        .Failed => "OS credential store failed",
+    }
+}
+
+priv fn prompt_secret_or_report(
+    prompt: str,
+    silent: bool,
+    max_bytes: u64,
+    allow_empty: bool,
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ok: bool = true
+    let opts: PromptOptions = PromptOptions { silent, max_bytes, allow_empty }
+    try {
+        out = read_secret(prompt, opts)?
+    } catch {
+        SecretError.Aborted => { ok = false; std.sys.Stdio.eprintln("bring: input cancelled") },
+        SecretError.Eof => { ok = false; std.sys.Stdio.eprintln("bring: input ended") },
+        SecretError.Empty => { ok = false; std.sys.Stdio.eprintln("bring: secret is empty") },
+        SecretError.NotTerminal => {
+            ok = false
+            std.sys.Stdio.eprintln("bring: could not open /dev/tty; use --stdin for non-interactive input")
+        },
+        SecretError.Mismatch => { ok = false; std.sys.Stdio.eprintln("bring: secrets do not match") },
+        std.sys.IoError { kind, .. } => {
+            ok = false
+            std.sys.Stdio.eprintln("bring: ${std.sys.IoKind.message(kind)}")
+        },
+    }
+    if ok { .Some(out) } else { .None }
+}
+
+priv fn prompt_text_or_report(prompt: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
+    let out: str = ""
+    let ok: bool = true
+    try {
+        out = read_text_line(prompt, max_bytes)?
+    } catch {
+        SecretError.Aborted => { ok = false; std.sys.Stdio.eprintln("bring: input cancelled") },
+        SecretError.Eof => { ok = false; std.sys.Stdio.eprintln("bring: input ended") },
+        SecretError.Empty => { ok = false; std.sys.Stdio.eprintln("bring: value is empty") },
+        SecretError.NotTerminal => {
+            ok = false
+            std.sys.Stdio.eprintln("bring: could not open /dev/tty; pass service and account as arguments")
+        },
+        SecretError.Mismatch => { ok = false; std.sys.Stdio.eprintln("bring: values do not match") },
+        std.sys.IoError { kind, .. } => {
+            ok = false
+            std.sys.Stdio.eprintln("bring: ${std.sys.IoKind.message(kind)}")
+        },
+        std.Malformed { .. } => { ok = false; std.sys.Stdio.eprintln("bring: value must be valid UTF-8") },
+    }
+    if ok { .Some(out) } else { .None }
+}
+
+priv fn open_vault_or_report() -> Option<Vault> needs { std.sys.Random, std.sys.Stdio } {
+    let res: Result<Vault, VaultError> = try {
+        Result.Ok { value: Vault.open()? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match res {
+        .Ok { value } => .Some(value),
+        .Err { error } => {
+            std.sys.Stdio.eprintln("bring: ${vault_error_message(error)}")
+            .None
+        },
+    }
+}
+
+/// Writes a secret to an inherited fd >= 3 or the clipboard. Never writes stdout/stderr.
+/// Returns the exit code.
+priv fn emit_secret(
+    secret: [u8],
+    fd_num: u64,
+    clipboard: bool,
+    newline: bool,
+    quiet: bool,
+) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    if clipboard {
+        let res: Result<(), std.sys.IoError> = try {
+            copy_to_clipboard(secret)?
+            Result.Ok { value: () }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        match res {
+            .Ok { .. } => {
+                if !quiet {
+                    std.sys.Stdio.write_out("Secret copied to clipboard\n") ?? ()
+                }
+                return 0
+            },
+            .Err { error } => {
+                let why: str = std.sys.IoKind.message(error.kind)
+                std.sys.Stdio.eprintln("bring: clipboard: $why")
+                return 1
+            },
+        }
+    }
+    if fd_num < 3u64 || fd_num > 2_147_483_647u64 {
+        std.sys.Stdio.eprintln("bring: --fd must be 3 or greater")
+        return 2
+    }
+    let raw: i32 = fd_num.to_i32()
+    let wfd: std.os.Fd = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(wfd, secret)?
+        if newline {
+            std.sys.Fs.write_all(wfd, b"\n")?
+        }
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let _ = std.os.into_raw(move wfd)
+    match res {
+        .Ok { .. } => 0,
+        .Err { error } => {
+            let why: str = std.sys.IoKind.message(error.kind)
+            std.sys.Stdio.eprintln("bring: $why")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Tty.Live,
+        std.sys.Random.Live,
+        ui.desktop.KeychainSys,
+        ui.desktop.CredentialHost.Live,
+    } {
+        let args: Vec<str> = std.os.args()
+        run_cli(args)
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio, std.sys.Process, std.sys.Random, ui.desktop.CredentialHost } {
+    if args.len() == 0u64 {
+        print_usage()
+        return 2
+    }
+    let command: str = args[0].clone()
+    if command == "--help" || command == "-h" || command == "help" {
+        print_usage()
+        return 0
+    }
+    if command == "--version" || command == "-V" || command == "version" {
+        print_version()
+        return 0
+    }
+
+    let positionals: Vec<str> = []
+    let fd_num: u64 = 1u64
+    let fd_given: bool = false
+    let clipboard: bool = false
+    let from_clipboard: bool = false
+    let from_stdin: bool = false
+    let confirm: bool = false
+    let allow_empty: bool = false
+    let newline: bool = false
+    let quiet: bool = false
+    let silent: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            print_usage()
+            return 0
+        } else if a == "--version" || a == "-V" {
+            print_version()
+            return 0
+        } else if a == "--clipboard" || a == "-c" {
+            if command == "set" {
+                from_clipboard = true
+            } else {
+                clipboard = true
+            }
+        } else if a == "--quiet" || a == "-q" {
+            quiet = true
+        } else if a == "--stdin" {
+            from_stdin = true
+        } else if a == "--confirm" {
+            confirm = true
+        } else if a == "--allow-empty" {
+            allow_empty = true
+        } else if a == "--newline" {
+            newline = true
+        } else if a == "--silent" || a == "-s" {
+            silent = true
+        } else if a == "--fd" {
+            i += 1u64
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("bring: --fd needs a value")
+                return 2
+            }
+            match parse_u64_arg(args[i]) {
+                .Some(v) => {
+                    fd_num = v
+                    fd_given = true
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("bring: invalid --fd value")
+                    return 2
+                },
+            }
+        } else if a == "--" {
+            i += 1u64
+            while i < args.len() {
+                positionals.push(args[i].clone())
+                i += 1u64
+            }
+            break
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("bring: unknown option '$a'")
+            return 2
+        } else {
+            positionals.push(a.clone())
+        }
+        i += 1u64
+    }
+
+    let is_key_cmd: bool = command == "get" || command == "delete" || command == "has"
+    if is_key_cmd {
+        if positionals.len() != 2u64 {
+            std.sys.Stdio.eprintln("bring: '$command' needs <service> <account>")
+            return 2
+        }
+    } else if command == "set" {
+        if positionals.len() > 2u64 {
+            std.sys.Stdio.eprintln("bring: 'set' takes at most <service> <account>; omit them to be prompted")
+            return 2
+        }
+    } else if command == "prompt" {
+        if positionals.len() != 0u64 {
+            std.sys.Stdio.eprintln("bring: 'prompt' takes no positional arguments")
+            return 2
+        }
+    } else {
+        std.sys.Stdio.eprintln("bring: unknown command '$command'")
+        return 2
+    }
+
+    if from_clipboard && command != "set" {
+        std.sys.Stdio.eprintln("bring: --clipboard read is only valid with 'set'")
+        return 2
+    }
+    if from_stdin && command != "set" {
+        std.sys.Stdio.eprintln("bring: --stdin is only valid with 'set'")
+        return 2
+    }
+    if from_stdin && from_clipboard {
+        std.sys.Stdio.eprintln("bring: --stdin and --clipboard cannot be combined")
+        return 2
+    }
+    if from_clipboard && confirm {
+        std.sys.Stdio.eprintln("bring: --confirm cannot be used with --clipboard read")
+        return 2
+    }
+    if from_stdin && confirm {
+        std.sys.Stdio.eprintln("bring: --confirm cannot be used with --stdin")
+        return 2
+    }
+    if clipboard && fd_given {
+        std.sys.Stdio.eprintln("bring: --clipboard cannot be combined with --fd")
+        return 2
+    }
+    if fd_given && fd_num < 3u64 {
+        std.sys.Stdio.eprintln("bring: --fd must be 3 or greater; stdout and stderr are refused")
+        return 2
+    }
+    let use_clipboard: bool = clipboard || !fd_given
+    if use_clipboard && newline {
+        std.sys.Stdio.eprintln("bring: --newline requires --fd")
+        return 2
+    }
+
+    if command == "prompt" {
+        match prompt_secret_or_report("Secret: ", silent, 65536u64, allow_empty) {
+            .Some(secret) => {
+                defer secret.zeroize()
+                return emit_secret(secret.view_of(), fd_num, use_clipboard, newline, quiet)
+            },
+            .None => return 1,
+        }
+    }
+
+    let service: str = if command == "set" {
+        if positionals.len() >= 1u64 {
+            positionals[0].clone()
+        } else {
+            match prompt_text_or_report("Service: ", 256u64) {
+                .Some(v) => v,
+                .None => return 1,
+            }
+        }
+    } else {
+        positionals[0].clone()
+    }
+    let account: str = if command == "set" {
+        if positionals.len() >= 2u64 {
+            positionals[1].clone()
+        } else {
+            match prompt_text_or_report("Account: ", 256u64) {
+                .Some(v) => v,
+                .None => return 1,
+            }
+        }
+    } else {
+        positionals[1].clone()
+    }
+
+    if command == "set" {
+        let vault: Vault = match open_vault_or_report() {
+            .Some(v) => v,
+            .None => return 1,
+        }
+        defer Vault.close(move vault)
+        let secret: std.bytes.Bytes = if from_clipboard {
+            let r: Result<std.bytes.Bytes, std.sys.IoError> = try {
+                Result.Ok { value: read_clipboard(65536u64)? }
+            } catch {
+                e => Result.Err { error: e },
+            }
+            match r {
+                .Ok { value: b } => {
+                    let cleared: Result<(), std.sys.IoError> = try {
+                        clear_clipboard()?
+                        Result.Ok { value: () }
+                    } catch {
+                        e => Result.Err { error: e },
+                    }
+                    match cleared {
+                        .Ok { .. } => b,
+                        .Err { error: e } => {
+                            b.zeroize()
+                            std.sys.Stdio.eprintln("bring: clipboard clear: ${std.sys.IoKind.message(e.kind)}")
+                            return 1
+                        },
+                    }
+                },
+                .Err { error: e } => {
+                    std.sys.Stdio.eprintln("bring: clipboard read: ${std.sys.IoKind.message(e.kind)}")
+                    return 1
+                },
+            }
+        } else if from_stdin {
+            let r: Result<std.bytes.Bytes, std.sys.IoError> = try {
+                Result.Ok { value: std.sys.Stdio.read_all_bytes(65536u64)? }
+            } catch {
+                e => Result.Err { error: e },
+            }
+            match r {
+                .Ok { value: b } => b,
+                .Err { error: e } => {
+                    std.sys.Stdio.eprintln("bring: stdin: ${std.sys.IoKind.message(e.kind)}")
+                    return 1
+                },
+            }
+        } else {
+            match prompt_secret_or_report("Secret: ", silent, 65536u64, false) {
+                .None => return 1,
+                .Some(first_secret) => {
+                    if !confirm {
+                        first_secret
+                    } else {
+                        match prompt_secret_or_report("Confirm: ", silent, 65536u64, false) {
+                            .None => {
+                                first_secret.zeroize()
+                                return 1
+                            },
+                            .Some(second_secret) => {
+                                defer second_secret.zeroize()
+                                if !std.crypto.ct_eq(first_secret.view_of(), second_secret.view_of()) {
+                                    first_secret.zeroize()
+                                    std.sys.Stdio.eprintln("bring: secrets do not match")
+                                    return 1
+                                }
+                                first_secret
+                            },
+                        }
+                    }
+                },
+            }
+        }
+        let sealed: SealedSecret = try {
+            Vault.ingest_bytes(vault, service, account, move secret)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bring: ${vault_error_message(e)}")
+                return 1
+            },
+        }
+        SealedSecret.release(move sealed)
+        return 0
+    }
+
+    if command == "delete" {
+        let deleted: Result<(), ui.desktop.CredentialError> = try {
+            ui.desktop.CredentialHost.delete(service, account)?
+            Result.Ok { value: () }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        match deleted {
+            .Ok { .. } => return 0,
+            .Err { error: e } => {
+                std.sys.Stdio.eprintln("bring: ${cred_message(e)}")
+                return 1
+            },
+        }
+    }
+
+    // get and has share retrieval through the encrypted variable path.
+    let vault: Vault = match open_vault_or_report() {
+        .Some(v) => v,
+        .None => return 1,
+    }
+    defer Vault.close(move vault)
+    let loaded: Result<SealedSecret, VaultError> = try {
+        Result.Ok { value: Vault.retrieve(vault, service, account)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match loaded {
+        .Err { error: e } => {
+            if command == "has" && (e is VaultError.NotFound) {
+                return 1
+            }
+            std.sys.Stdio.eprintln("bring: ${vault_error_message(e)}")
+            return 1
+        },
+        .Ok { value: sealed } => {
+            defer SealedSecret.release(move sealed)
+            if command == "has" {
+                return 0
+            }
+            let emitted: Result<u8, VaultError> = try {
+                Result.Ok { value: SealedSecret.use(sealed, vault, |plain: [u8]| -> u8 { emit_secret(plain, fd_num, use_clipboard, newline, quiet) })? }
+            } catch {
+                e => Result.Err { error: e },
+            }
+            match emitted {
+                .Ok { value } => return value,
+                .Err { error: e } => {
+                    std.sys.Stdio.eprintln("bring: ${vault_error_message(e)}")
+                    return 1
+                },
+            }
+        },
+    }
+}

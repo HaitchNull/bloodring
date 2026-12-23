@@ -1,0 +1,231 @@
+/// Secure terminal input from the controlling terminal.
+///
+/// Reads from `/dev/tty`, never stdin, with terminal echo and canonical editing disabled.
+/// `RevealLatest` shows the newest typed character as `*`-masked previous characters and the
+/// newest scalar after it. `Silent` masks every character immediately with `*`. `Plain` is used
+/// for non-secret fields such as service and account names.
+namespace bloodring
+
+/// Errors raised by the secure prompt.
+@derive(Copy, Eq, Show)
+pub enum SecretError {
+    /// The user pressed Ctrl-C, Ctrl-Z, or Escape.
+    Aborted,
+    /// End of input or Ctrl-D.
+    Eof,
+    /// No input bytes were entered and empty input is not allowed.
+    Empty,
+    /// `/dev/tty` is unavailable or not a terminal.
+    NotTerminal,
+    /// The confirmation entry did not match the first secret.
+    Mismatch,
+}
+
+/// How typed characters are displayed.
+@derive(Copy, Eq)
+pub enum MaskMode {
+    /// Show the field as plain text (service/account prompts).
+    Plain,
+    /// Mask all but the newest scalar; the previous scalar becomes `*` on the next key.
+    RevealLatest,
+    /// Mask every scalar immediately with `*`.
+    Silent,
+}
+
+/// Options for [[read_secret]].
+pub struct PromptOptions {
+    /// Mask every character immediately with `*` when `true`.
+    silent: bool = false,
+    /// Maximum accepted secret length in bytes.
+    max_bytes: u64 = 65536,
+    /// Whether an empty secret is accepted.
+    allow_empty: bool = false,
+}
+
+priv const MASK: str = "*"
+priv const CLEAR_LINE: str = "\r\u{1b}[K"
+priv const BELL: [u8] = [7u8]
+
+@inline
+priv fn is_continuation(b: u8) -> bool {
+    (b & 192u8) == 128u8
+}
+
+/// Counts UTF-8 scalar starts in `bytes`. Invalid bytes count as their own scalar.
+priv fn scalar_count(bytes: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..bytes.len() {
+        if !is_continuation(bytes[i]) { n += 1u64 }
+    }
+    n
+}
+
+/// Removes the final UTF-8 scalar from `secret`, zeroizing the erased bytes.
+priv fn pop_scalar(mut secret: std.bytes.Bytes) {
+    let n: u64 = secret.len()
+    if n == 0u64 { return }
+    let mut_start: u64 = n - 1u64
+    while mut_start > 0u64 && is_continuation(secret.byte(mut_start)) {
+        mut_start -= 1u64
+    }
+    secret.truncate_zeroize(mut_start)
+}
+
+/// Finds the starting byte of the last scalar in `secret`, or `0` if empty.
+priv fn last_scalar_start(secret: std.bytes.Bytes) -> u64 {
+    let n: u64 = secret.len()
+    if n == 0u64 { return 0u64 }
+    let start: u64 = n - 1u64
+    while start > 0u64 && is_continuation(secret.byte(start)) {
+        start -= 1u64
+    }
+    start
+}
+
+/// Clears the current prompt line and redraws it under the chosen mask mode.
+priv fn redraw(
+    tty: std.os.Fd,
+    prompt: str,
+    secret: std.bytes.Bytes,
+    last_start: u64,
+    mode: MaskMode,
+    mut line: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    line.clear()
+    line.push_str(CLEAR_LINE)
+    line.push_str(prompt)
+    let star: [u8] = MASK
+    match mode {
+        MaskMode.Plain => line.push_bytes(secret.view_of()),
+        MaskMode.Silent => {
+            let n: u64 = scalar_count(secret.view_of())
+            let i: u64 = 0u64
+            while i < n {
+                line.push_bytes(star)
+                i += 1u64
+            }
+        },
+        MaskMode.RevealLatest => {
+            let cut: u64 = if last_start <= secret.len() { last_start } else { secret.len() }
+            let masked: u64 = scalar_count(secret.view_of()[0u64..cut])
+            let i: u64 = 0u64
+            while i < masked {
+                line.push_bytes(star)
+                i += 1u64
+            }
+            if last_start <= secret.len() {
+                line.push_bytes(secret.view_of()[last_start..secret.len()])
+            }
+        },
+    }
+    std.sys.Fs.write_all(tty, line.view_of())?
+}
+
+/// Writes a short control response directly to the tty.
+priv fn tty_write(tty: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(tty, bytes)?
+}
+
+/// Reads one line from `/dev/tty` under `mode`.
+pub fn read_field(
+    prompt: str,
+    mode: MaskMode,
+    max_bytes: u64,
+    allow_empty: bool,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, SecretError } {
+    let tty: std.os.Fd = try {
+        std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
+    } catch {
+        std.sys.IoError { .. } => fail SecretError.NotTerminal,
+    }
+    defer std.sys.Fs.close_quiet(move tty)
+
+    let saved: std.sys.TtyMode = try {
+        std.sys.Tty.raw_mode(tty)?
+    } catch {
+        std.sys.IoError { .. } => fail SecretError.NotTerminal,
+    }
+    defer {
+        let _ = try std.sys.Tty.restore(tty, saved)
+        let _ = try tty_write(tty, b"\n")
+    }
+
+    let secret: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if max_bytes < 256u64 { max_bytes } else { 256u64 })
+    errdefer secret.zeroize()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    defer chunk.zeroize()
+    let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prompt.len() + 256u64)
+    defer line.zeroize()
+
+    let last_start: u64 = 0u64
+    redraw(tty, prompt, secret, last_start, mode, mut line)?
+
+    loop {
+        chunk.clear()
+        let got: u64 = std.sys.Fs.read_some(tty, mut chunk)?
+        if got == 0u64 { fail SecretError.Eof }
+        let view: [u8] = chunk.view_of()
+        let changed: bool = false
+        for k in 0..view.len() {
+            let b: u8 = view[k]
+            if b == 13u8 || b == 10u8 {
+                if secret.len() == 0u64 && !allow_empty {
+                    fail SecretError.Empty
+                }
+                if mode is MaskMode.RevealLatest {
+                    // Once submitted, every typed character is masked, including the newest.
+                    redraw(tty, prompt, secret, last_start, MaskMode.Silent, mut line)?
+                } else if changed {
+                    redraw(tty, prompt, secret, last_start, mode, mut line)?
+                }
+                return secret
+            } else if b == 3u8 || b == 26u8 || b == 27u8 {
+                fail SecretError.Aborted
+            } else if b == 4u8 {
+                fail SecretError.Eof
+            } else if b == 127u8 || b == 8u8 {
+                pop_scalar(mut secret)
+                last_start = last_scalar_start(secret)
+                changed = true
+            } else if b < 32u8 {
+                // Ignore other control bytes.
+            } else {
+                if secret.len() >= max_bytes {
+                    tty_write(tty, BELL) ?? ()
+                    continue
+                }
+                if !is_continuation(b) {
+                    last_start = secret.len()
+                }
+                secret.push_byte(b)
+                changed = true
+            }
+        }
+        if changed {
+            redraw(tty, prompt, secret, last_start, mode, mut line)?
+        }
+    }
+    secret
+}
+
+/// Reads one secret line from `/dev/tty` with `*` masking. The returned `Bytes` owns the secret;
+/// the caller must zeroize it after use.
+pub fn read_secret(prompt: str, opts: PromptOptions) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, SecretError } {
+    let mode: MaskMode = if opts.silent { MaskMode.Silent } else { MaskMode.RevealLatest }
+    read_field(prompt, mode, opts.max_bytes, opts.allow_empty)?
+}
+
+/// Reads one visible text line (service or account) from `/dev/tty`. Must be valid UTF-8.
+pub fn read_text_line(prompt: str, max_bytes: u64) -> str needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, SecretError, std.Malformed } {
+    let bytes: std.bytes.Bytes = read_field(prompt, MaskMode.Plain, max_bytes, false)?
+    let out: str = bytes.to_str()?
+    bytes.zeroize()
+    out
+}
+
+test "scalar_count counts UTF-8 scalars and invalid bytes" {
+    assert scalar_count(b"abc") == 3u64
+    assert scalar_count(b"a\xe2\x80\xa2b") == 3u64
+    assert scalar_count(b"\xff\xfe") == 2u64
+    assert scalar_count(b"") == 0u64
+}
