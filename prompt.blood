@@ -1,9 +1,10 @@
 /// Secure terminal input from the controlling terminal.
 ///
-/// Reads from `/dev/tty`, never stdin, with terminal echo and canonical editing disabled.
-/// `RevealLatest` shows the newest typed character as `*`-masked previous characters and the
-/// newest scalar after it. `Silent` masks every character immediately with `*`. `Plain` is used
-/// for non-secret fields such as service and account names.
+/// macOS and Linux read `/dev/tty`; Windows opens the console input and output devices
+/// (`CONIN$` / `CONOUT$`). The terminal is put into raw mode with echo and canonical editing
+/// disabled. `RevealLatest` shows the newest typed character as `*`-masked previous characters
+/// and the newest scalar after it. `Silent` masks every character immediately with `*`. `Plain`
+/// is used for non-secret fields such as service and account names.
 namespace bloodring
 
 /// Errors raised by the secure prompt.
@@ -15,7 +16,7 @@ pub enum SecretError {
     Eof,
     /// No input bytes were entered and empty input is not allowed.
     Empty,
-    /// `/dev/tty` is unavailable or not a terminal.
+    /// The controlling terminal is unavailable or not a terminal.
     NotTerminal,
     /// The confirmation entry did not match the first secret.
     Mismatch,
@@ -43,8 +44,140 @@ pub struct PromptOptions {
 }
 
 priv const MASK: str = "*"
-priv const CLEAR_LINE: str = "\r\u{1b}[K"
+priv const CLEAR_LINE: [u8] = b"\r\x1b[K"
 priv const BELL: [u8] = [7u8]
+priv const NEWLINE_POSIX: [u8] = b"\n"
+priv const NEWLINE_WINDOWS: [u8] = b"\r\n"
+priv const SPACES: [u8] = b"                                                                "
+
+priv struct Tty {
+    priv input: std.os.Fd,
+    priv output: std.os.Fd,
+}
+
+priv fn open_tty() -> Tty needs { std.sys.Fs } fails { SecretError } {
+    let input_path: str = if std.os.windows() { "CONIN$" } else { "/dev/tty" }
+    let output_path: str = if std.os.windows() { "CONOUT$" } else { "/dev/tty" }
+    let input: std.os.Fd = try {
+        std.sys.Fs.open(input_path, std.sys.OpenHow.ReadWrite)?
+    } catch {
+        std.sys.IoError { .. } => fail SecretError.NotTerminal,
+    }
+    let out_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.open(output_path, std.sys.OpenHow.ReadWrite)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match out_res {
+        .Ok { value } => Tty { input, output: value },
+        .Err { .. } => {
+            std.sys.Fs.close_quiet(move input)
+            fail SecretError.NotTerminal
+        },
+    }
+}
+
+priv fn close_tty(move tty: Tty) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move tty.output)
+    std.sys.Fs.close_quiet(move tty.input)
+}
+
+priv fn win_read_units(fd: std.os.Fd, mut units: [u16]) -> i32 needs { NativeSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "<tty>")
+    }
+    let pinned: Option<i32> = std.os.with_win32_handle<i32>(
+            fd.borrow(),
+            |h: u64| -> i32 {
+                let rc: i32 = NativeSys.win_console_read(h, mut units)
+                if rc < 0i32 {
+                    fail std.sys.io_of(std.os.EIO, "<tty>")
+                }
+                rc
+            },
+    )
+    match pinned {
+        .Some(v) => v,
+        .None => fail std.sys.io_of(std.os.EBADF, "<tty>"),
+    }
+}
+
+priv fn win_write_units(fd: std.os.Fd, units: [u16]) -> () needs { NativeSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        fail std.sys.io_of(std.os.ENOSYS, "<tty>")
+    }
+    let pinned: Option<i32> = std.os.with_win32_handle<i32>(
+            fd.borrow(),
+            |h: u64| -> i32 {
+                let rc: i32 = NativeSys.win_console_write(h, units)
+                if rc < 0i32 {
+                    fail std.sys.io_of(std.os.EIO, "<tty>")
+                }
+                rc
+            },
+    )
+    match pinned {
+        .Some(_) => (),
+        .None => fail std.sys.io_of(std.os.EBADF, "<tty>"),
+    }
+}
+
+/// Writes bytes to the terminal output. On Windows the UTF-8 bytes are sent as UTF-16 with
+/// `WriteConsoleW` so non-ASCII text survives legacy console code pages.
+priv fn tty_write(tty: Tty, bytes: [u8]) needs { std.sys.Fs, NativeSys } fails { std.sys.IoError } {
+    if std.os.windows() {
+        let text: str = try {
+            std.bytes.to_str(bytes)?
+        } catch {
+            std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "<tty>"),
+        }
+        let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(text)
+        defer std.mem.volatile_zero_slice(mut wide)
+        let units: [u16] = wide.view_of()
+        if units.len() > 1u64 {
+            win_write_units(tty.output, units[0u64..units.len() - 1u64])?
+        }
+        return
+    }
+    std.sys.Fs.write_all(tty.output, bytes)?
+}
+
+/// Reads one chunk from the terminal. On Windows `ReadConsoleW` yields UTF-16; it is decoded
+/// into UTF-8 before the shared key-processing loop sees it.
+priv fn tty_read(tty: Tty, mut chunk: std.bytes.Bytes) -> u64 needs { std.sys.Fs, NativeSys } fails { std.sys.IoError } {
+    if std.os.windows() {
+        return provide { std.mem.Arena } {
+            let units: [u16] = std.slice.new<u16>(128u64, 0u16)
+            defer std.mem.volatile_zero_slice(mut units)
+            let pending: u16 = 0u16
+            loop {
+                let got: i32 = win_read_units(tty.input, mut units)?
+                if got <= 0i32 {
+                    if pending != 0u16 {
+                        fail std.sys.io(std.sys.IoKind.Invalid, "<tty>")
+                    }
+                    break
+                }
+                let count: u64 = got.to_u64()
+                let decoded: Result<(), std.sys.Utf16Invalid> = try {
+                    std.sys.utf16_decode_chunk_into(units[0u64..count], mut pending, mut chunk)?
+                    Result.Ok { value: () }
+                } catch {
+                    e => Result.Err { error: e },
+                }
+                match decoded {
+                    .Ok { .. } => (),
+                    .Err { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "<tty>"),
+                }
+                if pending == 0u16 {
+                    break
+                }
+            }
+            chunk.len()
+        }
+    }
+    std.sys.Fs.read_some(tty.input, mut chunk)?
+}
 
 @inline
 priv fn is_continuation(b: u8) -> bool {
@@ -82,17 +215,18 @@ priv fn last_scalar_start(secret: std.bytes.Bytes) -> u64 {
     start
 }
 
-/// Clears the current prompt line and redraws it under the chosen mask mode.
+/// Clears the current prompt line and redraws it under the chosen mask mode. Returns the
+/// displayed byte length so the next redraw can erase trailing characters on Windows consoles.
 priv fn redraw(
-    tty: std.os.Fd,
+    tty: Tty,
     prompt: str,
     secret: std.bytes.Bytes,
     last_start: u64,
     mode: MaskMode,
     mut line: std.bytes.Bytes,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+    prev_len: u64,
+) -> u64 needs { std.sys.Fs, NativeSys } fails { std.sys.IoError } {
     line.clear()
-    line.push_str(CLEAR_LINE)
     line.push_str(prompt)
     let star: [u8] = MASK
     match mode {
@@ -118,36 +252,54 @@ priv fn redraw(
             }
         },
     }
-    std.sys.Fs.write_all(tty, line.view_of())?
+    let display_len: u64 = line.len()
+    if std.os.windows() {
+        tty_write(tty, b"\r")?
+        tty_write(tty, line.view_of())?
+        if prev_len > display_len {
+            let left: u64 = prev_len - display_len
+            while left > 0u64 {
+                let step: u64 = if left > SPACES.len() { SPACES.len() } else { left }
+                tty_write(tty, SPACES[0u64..step])?
+                left -= step
+            }
+        }
+    } else {
+        tty_write(tty, CLEAR_LINE)?
+        tty_write(tty, line.view_of())?
+    }
+    display_len
 }
 
-/// Writes a short control response directly to the tty.
-priv fn tty_write(tty: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_all(tty, bytes)?
-}
-
-/// Reads one line from `/dev/tty` under `mode`.
+/// Reads one line from the controlling terminal under `mode`.
 pub fn read_field(
     prompt: str,
     mode: MaskMode,
     max_bytes: u64,
     allow_empty: bool,
-) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, SecretError } {
-    let tty: std.os.Fd = try {
-        std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
-    } catch {
-        std.sys.IoError { .. } => fail SecretError.NotTerminal,
-    }
-    defer std.sys.Fs.close_quiet(move tty)
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Tty, NativeSys } fails { std.sys.IoError, SecretError } {
+    let tty: Tty = open_tty()?
+    defer close_tty(move tty)
 
     let saved: std.sys.TtyMode = try {
-        std.sys.Tty.raw_mode(tty)?
+        std.sys.Tty.raw_mode(tty.input)?
     } catch {
         std.sys.IoError { .. } => fail SecretError.NotTerminal,
     }
     defer {
-        let _ = try std.sys.Tty.restore(tty, saved)
-        let _ = try tty_write(tty, b"\n")
+        let restored: Result<(), std.sys.IoError> = try {
+            std.sys.Tty.restore(tty.input, saved)?
+            Result.Ok { value: () }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        match restored {
+            .Ok { .. } => {
+                let newline: [u8] = if std.os.windows() { NEWLINE_WINDOWS } else { NEWLINE_POSIX }
+                let _ = try tty_write(tty, newline)
+            },
+            .Err { .. } => (),
+        }
     }
 
     let secret: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if max_bytes < 256u64 { max_bytes } else { 256u64 })
@@ -158,11 +310,11 @@ pub fn read_field(
     defer line.zeroize()
 
     let last_start: u64 = 0u64
-    redraw(tty, prompt, secret, last_start, mode, mut line)?
+    let last_len: u64 = redraw(tty, prompt, secret, last_start, mode, mut line, 0u64)?
 
     loop {
         chunk.clear()
-        let got: u64 = std.sys.Fs.read_some(tty, mut chunk)?
+        let got: u64 = tty_read(tty, mut chunk)?
         if got == 0u64 { fail SecretError.Eof }
         let view: [u8] = chunk.view_of()
         let changed: bool = false
@@ -174,9 +326,9 @@ pub fn read_field(
                 }
                 if mode is MaskMode.RevealLatest {
                     // Once submitted, every typed character is masked, including the newest.
-                    redraw(tty, prompt, secret, last_start, MaskMode.Silent, mut line)?
+                    last_len = redraw(tty, prompt, secret, last_start, MaskMode.Silent, mut line, last_len)?
                 } else if changed {
-                    redraw(tty, prompt, secret, last_start, mode, mut line)?
+                    last_len = redraw(tty, prompt, secret, last_start, mode, mut line, last_len)?
                 }
                 return secret
             } else if b == 3u8 || b == 26u8 || b == 27u8 {
@@ -202,21 +354,21 @@ pub fn read_field(
             }
         }
         if changed {
-            redraw(tty, prompt, secret, last_start, mode, mut line)?
+            last_len = redraw(tty, prompt, secret, last_start, mode, mut line, last_len)?
         }
     }
     secret
 }
 
-/// Reads one secret line from `/dev/tty` with `*` masking. The returned `Bytes` owns the secret;
-/// the caller must zeroize it after use.
-pub fn read_secret(prompt: str, opts: PromptOptions) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, SecretError } {
+/// Reads one secret line from the controlling terminal with `*` masking. The returned `Bytes`
+/// owns the secret; the caller must zeroize it after use.
+pub fn read_secret(prompt: str, opts: PromptOptions) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Tty, NativeSys } fails { std.sys.IoError, SecretError } {
     let mode: MaskMode = if opts.silent { MaskMode.Silent } else { MaskMode.RevealLatest }
     read_field(prompt, mode, opts.max_bytes, opts.allow_empty)?
 }
 
-/// Reads one visible text line (service or account) from `/dev/tty`. Must be valid UTF-8.
-pub fn read_text_line(prompt: str, max_bytes: u64) -> str needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError, SecretError, std.Malformed } {
+/// Reads one visible text line (service or account) from the controlling terminal. Must be valid UTF-8.
+pub fn read_text_line(prompt: str, max_bytes: u64) -> str needs { std.sys.Fs, std.sys.Tty, NativeSys } fails { std.sys.IoError, SecretError, std.Malformed } {
     let bytes: std.bytes.Bytes = read_field(prompt, MaskMode.Plain, max_bytes, false)?
     let out: str = bytes.to_str()?
     bytes.zeroize()

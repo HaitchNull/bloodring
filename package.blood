@@ -7,4 +7,17 @@ Package {
     entry: "bloodring.main"
     caps: [.Fs, .Env, .Stdio, .Tty, .Process, .Random]
     deps: [Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bloodring_lin_*", "bloodring_win_*"]
+        linux: Link {
+            c_sources: ["lin_secret.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra"]
+            libs: ["dl", "pthread"]
+        }
+        windows: Link {
+            c_sources: ["win_support.c"]
+            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            libs: ["advapi32"]
+        }
+    }
 }

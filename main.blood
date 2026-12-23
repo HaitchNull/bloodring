@@ -3,7 +3,7 @@ namespace bloodring
 
 priv const VERSION: str = "0.5.0"
 
-priv const USAGE: str = "bloodring ${VERSION} - secure credential CLI\n\nUSAGE:\n    bring <command> [options] [service] [account]\n\nCOMMANDS:\n    set                          Prompt for service, account, then secret; store in keychain\n    set -c                       Read the secret from the clipboard and store it\n    get <service> <account>       Copy a secret to the OS clipboard and say so\n    delete <service> <account>    Delete a stored secret\n    has <service> <account>       Exit 0 when the secret exists, 1 otherwise\n    prompt                        Read a secret and copy it to the clipboard (or --fd)\n\nOPTIONS:\n    --silent, -s                  Mask every typed secret character immediately with *\n    --stdin                       For set: read the secret from stdin instead of /dev/tty\n    --confirm                     For set: prompt twice and require the same secret\n    --allow-empty                 For prompt: accept an empty secret\n    --clipboard, -c               set: read from clipboard; get/prompt: copy to clipboard\n    --fd N                        For get/prompt: write the secret to inherited fd N (3 or greater)\n    --newline                     For get/prompt with --fd: append a newline after the secret\n    --quiet, -q                   Suppress the clipboard confirmation message\n    --help, -h                    Show this help\n    --version, -V                 Show the version\n\nSECURITY:\n    Secret bytes are never written to stdout, stderr, argv, or the environment.\n    Prompted secrets are read from /dev/tty, never stdin, with echo and line editing off.\n    By default the newest typed character is visible and becomes * when the next character is\n    typed. Use --silent/-s when someone may be watching remotely. The secret is zeroized after use.\n    Delivery is the OS clipboard by default (silent with --quiet), or an inherited fd >= 3.\n    The clipboard is readable by other applications; --fd 1 and --fd 2 are refused.\n"
+priv const USAGE: str = "bloodring ${VERSION} - secure credential CLI\n\nUSAGE:\n    bring <command> [options] [service] [account]\n\nCOMMANDS:\n    set                          Prompt for service, account, then secret; store in OS credential manager\n    set -c                       Read the secret from the clipboard and store it\n    get <service> <account>       Copy a secret to the OS clipboard and say so\n    delete <service> <account>    Delete a stored secret\n    has <service> <account>       Exit 0 when the secret exists, 1 otherwise\n    prompt                        Read a secret and copy it to the clipboard (or --fd)\n\nOPTIONS:\n    --silent, -s                  Mask every typed secret character immediately with *\n    --stdin                       For set: read the secret from stdin instead of the terminal prompt\n    --confirm                     For set: prompt twice and require the same secret\n    --allow-empty                 For prompt: accept an empty secret\n    --clipboard, -c               set: read from clipboard; get/prompt: copy to clipboard\n    --fd N                        For get/prompt: write the secret to inherited fd N (3 or greater)\n    --newline                     For get/prompt with --fd: append a newline after the secret\n    --quiet, -q                   Suppress the clipboard confirmation message\n    --help, -h                    Show this help\n    --version, -V                 Show the version\n\nSECURITY:\n    Secret bytes are never written to stdout, stderr, argv, or the environment.\n    Prompted secrets are read from the controlling terminal, never stdin, with echo and line editing off.\n    By default the newest typed character is visible and becomes * when the next character is\n    typed. Use --silent/-s when someone may be watching remotely. The secret is zeroized after use.\n    Delivery is the OS clipboard by default (silent with --quiet), or an inherited fd >= 3.\n    The clipboard is readable by other applications; --fd 1 and --fd 2 are refused.\n"
 
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(USAGE) ?? ()
@@ -21,7 +21,7 @@ priv fn parse_u64_arg(s: str) -> Option<u64> {
     }
 }
 
-priv fn cred_message(e: ui.desktop.CredentialError) -> str {
+priv fn cred_message(e: CredentialError) -> str {
     match e {
         .NotFound => "credential not found",
         .InvalidKey => "invalid service or account",
@@ -37,7 +37,7 @@ priv fn prompt_secret_or_report(
     silent: bool,
     max_bytes: u64,
     allow_empty: bool,
-) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio, NativeSys } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let ok: bool = true
     let opts: PromptOptions = PromptOptions { silent, max_bytes, allow_empty }
@@ -60,7 +60,7 @@ priv fn prompt_secret_or_report(
     if ok { .Some(out) } else { .None }
 }
 
-priv fn prompt_text_or_report(prompt: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio } {
+priv fn prompt_text_or_report(prompt: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio, NativeSys } {
     let out: str = ""
     let ok: bool = true
     try {
@@ -164,13 +164,15 @@ pub fn main() -> u8 {
         std.sys.Random.Live,
         ui.desktop.KeychainSys,
         ui.desktop.CredentialHost.Live,
+        CredentialHost.Live,
+        NativeSys,
     } {
         let args: Vec<str> = std.os.args()
         run_cli(args)
     }
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio, std.sys.Process, std.sys.Random, ui.desktop.CredentialHost } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Tty, std.sys.Stdio, std.sys.Process, std.sys.Random, CredentialHost, NativeSys } {
     if args.len() == 0u64 {
         print_usage()
         return 2
@@ -431,8 +433,8 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Tty, std.sys.S
     }
 
     if command == "delete" {
-        let deleted: Result<(), ui.desktop.CredentialError> = try {
-            ui.desktop.CredentialHost.delete(service, account)?
+        let deleted: Result<(), CredentialError> = try {
+            CredentialHost.delete(service, account)?
             Result.Ok { value: () }
         } catch {
             e => Result.Err { error: e },

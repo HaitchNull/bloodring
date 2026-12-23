@@ -5,7 +5,7 @@ priv fn print_error(context: str, message: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("vaultdemo: $context: $message")
 }
 
-priv fn demo() -> u8 needs { std.sys.Stdio, std.sys.Random, ui.desktop.CredentialHost } {
+priv fn demo() -> u8 needs { std.sys.Stdio, std.sys.Random, bloodring.CredentialHost } {
     let vault: bloodring.Vault = try {
         bloodring.Vault.open()?
     } catch {
@@ -64,6 +64,8 @@ pub fn main() -> u8 {
         std.sys.Random.Live,
         ui.desktop.KeychainSys,
         ui.desktop.CredentialHost.Live,
+        bloodring.CredentialHost.Live,
+        bloodring.NativeSys,
     } {
         demo()
     }

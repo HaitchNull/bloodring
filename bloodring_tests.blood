@@ -8,13 +8,16 @@ test "numeric option values" {
 }
 
 test "credential error messages are specific" {
-    assert cred_message(ui.desktop.CredentialError.NotFound) == "credential not found"
-    assert cred_message(ui.desktop.CredentialError.AccessDenied) == "access denied by the OS credential store"
-    assert cred_message(ui.desktop.CredentialError.Unsupported) == "OS credential store is not supported on this platform"
+    assert cred_message(CredentialError.NotFound) == "credential not found"
+    assert cred_message(CredentialError.InvalidKey) == "invalid service or account"
+    assert cred_message(CredentialError.InvalidSecret) == "invalid secret (empty or too large)"
+    assert cred_message(CredentialError.AccessDenied) == "access denied by the OS credential store"
+    assert cred_message(CredentialError.Unsupported) == "OS credential store is not supported on this platform"
+    assert cred_message(CredentialError.Failed) == "OS credential store failed"
 }
 
 test "vault seals, stores, retrieves, authenticates, and locks" {
-    provide { std.sys.Random.Live, ui.desktop.CredentialHost.Memory } {
+    provide { std.sys.Random.Live, CredentialHost.Memory } {
         let vault: Vault = Vault.open()?
         let secret: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
         secret.push_str("s3cr3t!")

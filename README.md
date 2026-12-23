@@ -10,8 +10,9 @@ then adds a safer prompt and delivery layer for shells and Blood applications.
 ## What bloodring adds over Rust keyring
 
 - **CLI first**: interactive `set`, `get`, `has`, `delete`, and `prompt` commands.
-- **Safer enrollment**: prompts for Service, Account, and Secret on `/dev/tty`; never reads a
-  prompted secret from stdin.
+- **Safer enrollment**: prompts for Service, Account, and Secret on the controlling terminal
+  (`/dev/tty` on macOS/Linux, `CONIN$`/`CONOUT$` on Windows); never reads a prompted secret from
+  stdin.
 - **Password display policy**: the newest character stays visible until the next key is typed,
   then becomes `*`; under `--silent` / `-s` every character is masked immediately. Enter masks the
   final character before the newline.
@@ -33,8 +34,9 @@ then adds a safer prompt and delivery layer for shells and Blood applications.
   a persistent vault or long-lived secret manager.
 
 Like Rust `keyring`, bloodring uses service and account names and leaves long-term storage to the
-OS credential manager. On macOS that is Keychain Services. Linux Secret Service and Windows
-Credential Manager live backends are planned, not yet implemented in the current Blood package.
+OS credential manager. The live backends are macOS Keychain Services, Linux Secret Service over
+the session D-Bus (the service Python `keyring`'s SecretService backend uses), and the Windows
+Credential Manager.
 
 ## Status and scope
 
@@ -55,18 +57,24 @@ retain a `SealedSecret`, the application's developer owns that lifetime and its 
 ## What is implemented
 
 - `bring set`, `get`, `has`, `delete`, and `prompt`.
-- Interactive Service, Account, and Secret prompts on `/dev/tty`.
+- Interactive Service, Account, and Secret prompts on `/dev/tty` on macOS/Linux and on the
+  Windows console (`CONIN$` / `CONOUT$`).
 - Default single-character reveal masking: the newest character is visible, previous characters
   are `*`, and Enter masks the final character before the newline.
 - `--silent` / `-s` immediate `*` masking for every character.
-- Input from `/dev/tty`, stdin (`set --stdin`), or the OS clipboard (`set -c`).
+- Input from the controlling terminal, stdin (`set --stdin`), or the OS clipboard (`set -c`).
 - Clipboard ingestion clears the source clipboard immediately after reading it and fails closed,
   wiping the captured value, if clearing fails.
 - Secure output delivery through the OS clipboard by default, or an inherited descriptor
   `--fd N` with `N >= 3`. Secret bytes never go to stdout, stderr, argv, or the environment.
   `--fd 1` and `--fd 2` are refused.
 - `--quiet` / `-q` suppresses the clipboard confirmation line.
-- macOS Keychain storage through Blood's `ui.desktop.CredentialHost.Live`.
+- Native OS credential storage through `bloodring.CredentialHost.Live`:
+  - macOS Keychain Services via Blood's `ui.desktop.CredentialHost.Live`.
+  - Linux Secret Service via libsecret loaded at runtime, using Python keyring's `service`,
+    `username`, and `application` attributes.
+  - Windows Credential Manager via `CredReadW` / `CredWriteW` / `CredDeleteW`, using Python
+    keyring's service target and `<account>@<service>` compound-target fallback.
 - Opaque `SealedSecret` and in-process `Vault` library API with AES-256-GCM, random nonces,
   service/account/purpose-bound associated data, `SealedSecret.use`, `Vault.ingest_bytes`,
   `Vault.ingest_fd`, `Vault.ingest_stdin`, `Vault.ingest_clipboard`, `Vault.retrieve`,
@@ -76,12 +84,21 @@ retain a `SealedSecret`, the application's developer owns that lifetime and its 
 - Volatile zeroization of bloodring buffers on normal and handled error paths.
 - Unit and integration tests covering the prompt, masking, UTF-8, backspace, keychain round-trip,
   clipboard clearing, fd delivery, wrong-key rejection, and vault lock invalidation.
+- Cross-target compilation of the Linux and Windows paths (including C shim compilation and
+  target-symbol pruning).
 
 ## What is not implemented or not guaranteed
 
-- Linux Secret Service and Windows Credential Manager live backends. The current live backend is
-  macOS Keychain only; other platforms report `Unsupported`.
-- A Windows console prompt equivalent. The prompt uses `/dev/tty` and POSIX terminal modes.
+- Linux Secret Service has no file fallback. It requires a running Secret Service provider
+  reachable over the session D-Bus plus loadable `libsecret-1.so.0` / GLib; missing libraries
+  report `Unsupported`, and provider or unlock failures report `Failed` or `AccessDenied`.
+- Windows generic credential blobs are limited by Windows to 2560 bytes; larger secrets fail with
+  `InvalidSecret` even though the generic credential contract allows up to 65536 bytes. They are
+  stored as raw bytes, not Python keyring's UTF-16 text encoding, so byte fidelity is preserved
+  but cross-reading with Python keyring on Windows is not guaranteed.
+- End-to-end live tests on Linux and Windows. The in-repo integration suite exercises macOS; the
+  Linux and Windows paths are checked by cross-target compilation and need a real Secret Service
+  session or Windows desktop for live tests.
 - `mlock`, `VirtualLock`, or anti-core-dump memory protection. Keys and scratch buffers can still
   be swapped or captured in core dumps.
 - Protection against a same-user debugger, root, injected library, or memory-reading process.
@@ -95,7 +112,8 @@ retain a `SealedSecret`, the application's developer owns that lifetime and its 
   copies.
 - Audited cryptography or an audited FFI boundary. Blood's `std.crypto` is pre-alpha and
   unaudited. The `ui.desktop` package uses C/Objective-C FFI for macOS Keychain access and links
-  Apple frameworks. Blood's compiler and ownership checker are also pre-alpha.
+  Apple frameworks; bloodring also uses small C shims for Linux Secret Service and Windows
+  Credential Manager / console I/O. Blood's compiler and ownership checker are also pre-alpha.
 
 ## CLI usage
 
@@ -117,7 +135,8 @@ bring prompt --fd 3                  # read a secret and write it only to fd 3
   the newline. Backspace updates the display and shows the new last character again.
 - `--silent` / `-s`: displays `*`, `**`, `***` immediately. Use this when someone may be watching
   remotely or over a screen share.
-- Service and account prompts are plain visible text. All prompts read `/dev/tty`, never stdin.
+- Service and account prompts are plain visible text. Prompts read the controlling terminal,
+  never stdin.
 - Revealing one character at a time has a shoulder-surfing risk similar to watching the keyboard.
 
 ### Delivery and CI
@@ -140,21 +159,32 @@ fails, the captured bytes are wiped and nothing is stored.
 ## Using bloodring from a Blood application
 
 ```blood
-provide { std.sys.Random.Live, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } {
-    let vault: Vault = Vault.open()?
+provide {
+    std.sys.Random.Live,
+    ui.desktop.KeychainSys,
+    ui.desktop.CredentialHost.Live,
+    bloodring.CredentialHost.Live,
+    bloodring.NativeSys,
+} {
+    let vault: bloodring.Vault = bloodring.Vault.open()?
 
-    let sealed: SealedSecret = Vault.ingest_bytes(vault, "github", "work", move input)?
+    let sealed: bloodring.SealedSecret = bloodring.Vault.ingest_bytes(
+        vault, "github", "work", move input
+    )?
 
-    let reply: str = SealedSecret.use(sealed, vault, |plain: [u8]| -> str {
+    let reply: str = bloodring.SealedSecret.use(sealed, vault, |plain: [u8]| -> str {
         call_service_for_this_request(plain)
     })?
 
-    SealedSecret.release(move sealed)
+    bloodring.SealedSecret.release(move sealed)
 
-    Vault.lock(mut vault)?
-    Vault.close(move vault)
+    bloodring.Vault.lock(mut vault)?
+    bloodring.Vault.close(move vault)
 }
 ```
+
+The provider list includes the packages whose FFI symbols the program links. `bloodring.NativeSys`
+is the narrow Linux/Windows shim capability; on macOS its operations are compiled out.
 
 `SealedSecret` is a short-lived least-exposure handle, not a bank vault. Intended use is:
 
@@ -236,17 +266,24 @@ rejects implicit drops is a possible future hardening step.
 - `Vault` holds a random AES-256-GCM key schedule. Sealing uses a fresh random 96-bit nonce and
   associated data binding the format version `bloodring.v1`, service, account, and purpose
   `credential`.
-- The OS keychain stores the original credential encrypted by the OS. `Vault.retrieve` loads it
-  and immediately seals it under the new process session key; the plaintext keychain response is
-  zeroized.
-- `Vault.ingest_bytes` seals first, stores through `ui.desktop.CredentialHost`, then zeroizes the
+- The OS credential manager stores the original credential under OS protection.
+  `Vault.retrieve` loads it and immediately seals it under the new process session key; the
+  plaintext credential-manager response is zeroized.
+- `Vault.ingest_bytes` seals first, stores through `bloodring.CredentialHost`, then zeroizes the
   input. `ingest_fd`, `ingest_stdin`, and `ingest_clipboard` read bounded input and use the same
   path. Clipboard ingestion also clears the source clipboard.
 - `SealedSecret.use` authenticates and decrypts into a private `Bytes` scratch buffer, invokes
   the callback with a borrow, and zeroizes the scratch buffer on return or error.
-- bloodring's own `.blood` sources contain no FFI declarations or unsafe blocks. The trusted base
-  includes the precompiled Blood standard library and compiler, `std.crypto`, and the `ui.desktop`
-  Keychain package with its C/Objective-C sources and Apple framework links.
+- The Linux backend loads `libsecret-1.so.0` and GLib with `dlopen` in `lin_secret.c` and calls
+  libsecret's binary Secret Service API with a NULL schema and Python keyring's attributes. It
+  never writes a fallback file. The Windows backend in `win_support.c` calls `advapi32` generic
+  credential APIs directly and reads/writes the console with `ReadConsoleW` / `WriteConsoleW`.
+  The macOS backend remains `ui.desktop`'s C/Objective-C Keychain shim.
+- bloodring's own `.blood` sources declare their native calls through the narrow `NativeSys`
+  service in `native.blood` and contain no `std.Unsafe` blocks or raw pointer arithmetic. The
+  trusted base includes the precompiled Blood standard library and compiler, `std.crypto`, the
+  `ui.desktop` Keychain package with its C/Objective-C sources and Apple framework links, and
+  bloodring's `lin_secret.c` and `win_support.c` shims plus the Linux libsecret/GLib runtime.
 
 ## Example application
 
@@ -274,18 +311,23 @@ uv run --no-project python tests/test_bring.py
 
 ## Layout
 
-- `prompt.blood` - `/dev/tty` raw-mode field prompt, `*` masking, UTF-8/backspace handling.
+- `prompt.blood` - controlling-terminal raw-mode field prompt, `*` masking, UTF-8/backspace
+  handling, `/dev/tty` on POSIX and `CONIN$`/`CONOUT$` on Windows.
 - `sealed.blood` - opaque `SealedSecret`, decrypt-on-use callback, release, `VaultError`.
 - `vault.blood` - session-key `Vault`, AEAD sealing, keychain ingest/retrieve, fd/stdin/clipboard helpers.
+- `credential_live.blood` - live `CredentialHost.Live` dispatch for macOS, Linux, and Windows.
+- `native.blood` - narrow public FFI service declarations for the Linux/Windows C shims.
+- `win_support.c` - Windows Credential Manager and console shims.
+- `lin_secret.c` - Linux Secret Service shim (runtime-loaded libsecret/GLib).
 - `main.blood` - CLI parser, commands, keychain calls, clipboard/fd delivery.
 - `clipboard.blood` - OS clipboard subprocess bridge using stdin/stdout (secret never in argv or environment).
 - `bloodring_tests.blood` - unit tests.
-- `tests/test_bring.py` - PTY prompt tests and live Keychain/Clipboard/fd tests.
+- `tests/test_bring.py` - PTY prompt tests and live macOS Keychain/Clipboard/fd tests.
 
 ## Possible future work
 
-- Linux Secret Service and Windows Credential Manager live backends.
-- Windows console prompt equivalent and a standalone service package.
+- Optional headless Linux keyutils backend as an explicit alternative when no Secret Service is
+  available.
 - Optional audited crypto backend, such as libsodium through a narrow FFI wrapper.
 - Optional memory locking or dump exclusion, clearly owned by the application.
 - Optional retrieval clipboard clearing after a timeout.

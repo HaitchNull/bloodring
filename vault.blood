@@ -80,7 +80,7 @@ priv fn seal_view(
 }
 
 /// Maps an OS credential-store failure into the vault vocabulary.
-priv fn store_error(e: ui.desktop.CredentialError) -> VaultError {
+priv fn store_error(e: CredentialError) -> VaultError {
     match e {
         .NotFound => VaultError.NotFound,
         .InvalidKey => VaultError.InvalidKey,
@@ -99,11 +99,11 @@ pub fn Vault.ingest_bytes(
     service: str,
     account: str,
     move secret: std.bytes.Bytes,
-) -> SealedSecret needs { std.sys.Random, ui.desktop.CredentialHost } fails { VaultError } {
+) -> SealedSecret needs { std.sys.Random, CredentialHost } fails { VaultError } {
     defer secret.zeroize()
     let sealed: SealedSecret = seal_view(vault, service, account, secret.view_of())?
-    let stored: Result<(), ui.desktop.CredentialError> = try {
-        ui.desktop.CredentialHost.set(service, account, secret.view_of())?
+    let stored: Result<(), CredentialError> = try {
+        CredentialHost.set(service, account, secret.view_of())?
         Result.Ok { value: () }
     } catch {
         e => Result.Err { error: e },
@@ -123,9 +123,9 @@ pub fn Vault.retrieve(
     vault: Vault,
     service: str,
     account: str,
-) -> SealedSecret needs { std.sys.Random, ui.desktop.CredentialHost } fails { VaultError } {
+) -> SealedSecret needs { std.sys.Random, CredentialHost } fails { VaultError } {
     let raw: Vec<u8> = try {
-        ui.desktop.CredentialHost.get(service, account)?
+        CredentialHost.get(service, account)?
     } catch {
         e => {
             let mapped: VaultError = store_error(e)
@@ -169,7 +169,7 @@ pub fn Vault.ingest_fd(
     account: str,
     fd_num: u64,
     max_bytes: u64,
-) -> SealedSecret needs { std.sys.Fs, std.sys.Random, ui.desktop.CredentialHost } fails { std.sys.IoError, VaultError } {
+) -> SealedSecret needs { std.sys.Fs, std.sys.Random, CredentialHost } fails { std.sys.IoError, VaultError } {
     let bytes: std.bytes.Bytes = read_secret_fd(fd_num, max_bytes)?
     Vault.ingest_bytes(vault, service, account, move bytes)?
 }
@@ -180,7 +180,7 @@ pub fn Vault.ingest_stdin(
     service: str,
     account: str,
     max_bytes: u64,
-) -> SealedSecret needs { std.sys.Stdio, std.sys.Random, ui.desktop.CredentialHost } fails { std.sys.IoError, VaultError } {
+) -> SealedSecret needs { std.sys.Stdio, std.sys.Random, CredentialHost } fails { std.sys.IoError, VaultError } {
     let bytes: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(max_bytes)?
     Vault.ingest_bytes(vault, service, account, move bytes)?
 }
@@ -191,7 +191,7 @@ pub fn Vault.ingest_clipboard(
     service: str,
     account: str,
     max_bytes: u64,
-) -> SealedSecret needs { std.sys.Process, std.sys.Random, ui.desktop.CredentialHost } fails { std.sys.IoError, VaultError } {
+) -> SealedSecret needs { std.sys.Process, std.sys.Random, CredentialHost } fails { std.sys.IoError, VaultError } {
     let bytes: std.bytes.Bytes = read_clipboard(max_bytes)?
     let cleared: Result<(), std.sys.IoError> = try {
         clear_clipboard()?

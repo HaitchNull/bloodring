@@ -1,0 +1,25 @@
+/// Narrow native FFI symbols backing the Linux and Windows implementations.
+///
+/// Application roots opt into these symbols with `provide { bloodring.NativeSys }`; on each
+/// platform only that platform's operations are linked. macOS does not use this service.
+namespace bloodring
+
+pub extern service NativeSys {
+    @target(os: "linux")
+    fn lin_get(service: [u8], account: [u8], mut out: [u8]) -> i64 = "bloodring_lin_secret_get"
+    @target(os: "linux")
+    fn lin_set(service: [u8], account: [u8], secret: [u8]) -> i32 = "bloodring_lin_secret_set"
+    @target(os: "linux")
+    fn lin_delete(service: [u8], account: [u8]) -> i32 = "bloodring_lin_secret_delete"
+
+    @target(os: "windows")
+    fn win_cred_get(service: [u8], account: [u8], mut out: [u8]) -> i64 = "bloodring_win_cred_get"
+    @target(os: "windows")
+    fn win_cred_set(service: [u8], account: [u8], secret: [u8]) -> i32 = "bloodring_win_cred_set"
+    @target(os: "windows")
+    fn win_cred_delete(service: [u8], account: [u8]) -> i32 = "bloodring_win_cred_delete"
+    @target(os: "windows")
+    fn win_console_read(handle: u64, mut buf: [u16]) -> i32 = "bloodring_win_console_read"
+    @target(os: "windows")
+    fn win_console_write(handle: u64, buf: [u16]) -> i32 = "bloodring_win_console_write"
+}
