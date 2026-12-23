@@ -1,3 +1,5 @@
 * text=auto eol=lf
+# Blood is not yet in GitHub Linguist's languages.yml; keep the intended mapping.
 *.blood linguist-language=Blood
-tests/*.py linguist-detectable=false
+# The test harness is Python but not part of the project's implementation languages.
+tests/*.py -linguist-detectable
