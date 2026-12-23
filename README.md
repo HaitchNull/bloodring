@@ -1,4 +1,4 @@
-# bloodring
+# bloodring 🩸
 
 bloodring is a Blood rewrite of Rust's [`keyring`](https://crates.io/crates/keyring) crate model:
 a small credential CLI and library that stores service/account secrets in the operating system's
